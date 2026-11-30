@@ -585,6 +585,7 @@ function solveBFS(board) {
 	}
 }
 
+/** @type {{()=>HTMLElement}} */
 let $1 = (s, c) => (c||document).querySelector(s);
 
 let strPositions = "8600720030121363653454";
@@ -664,6 +665,11 @@ let goLevel = (offset) => {
 let prevLevel = () => goLevel(-1);
 let nextLevel = () => goLevel(+1);
 
+let alert = (msg) => {
+	$1('.msg').classList.toggle('visible', true);
+	$1('.msg .msg-content').textContent = msg;
+};
+
 let showSuccess = () => setTimeout(()=>alert('You win!'),1);
 
 canvas.addEventListener('click', e => {
@@ -701,6 +707,10 @@ canvas.addEventListener('click', e => {
 		default:
 			break;
 	}
+});
+
+$1('.msg .msg-btn-ok').addEventListener('click', e => {
+	$1('.msg').classList.toggle('visible', false);
 });
 
 $1('#btn-solve').addEventListener('click', e => {

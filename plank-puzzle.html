@@ -10,6 +10,11 @@
 		.app { width: max-content; margin: auto; padding: 10px; }
 		.top-buttons, .bottom-buttons { margin: 10px 0; }
 		button:not(:disabled) { cursor: pointer; }
+		.msg { position: absolute; z-index: 2; top: 0; left: 0; width: 100%; height: 100vh; display: flex; place-items: center; background-color: #00000099; }
+		.msg:not(.visible) { display: none; }
+		.msg .msg-body { margin: auto; width: max-content; text-align: center; background-color: #eee; padding: 40px; border-radius: 5px; }
+		.msg .msg-content { padding: 20px; }
+		.msg .msg-btn-ok { padding: 0 16px; }
 	</style>
 </head>
 <body>
@@ -29,6 +34,8 @@
 			<span>Level: </span><span id="level-number">0/0</span>
 		</div>
 	</div>
+
+	<div class="msg"><div class="msg-body"><div class="msg-content"></div><button type="button" class="msg-btn-ok">OK</button></div></div>
 
 	<script src="plank-puzzle-solver.js" type="module"></script>
 </body>
