@@ -601,6 +601,7 @@ if (usp.has('p') && usp.has('n')) {
 let timer = 0;
 let canvas = $1('canvas#plank-canvas');
 let ctx = canvas.getContext('2d');
+const EVT_CLICK = 'click';
 const UI_STATE_ANIMATE = 'animate';
 const UI_STATE_IDLE = 'idle';
 let uiState = UI_STATE_IDLE;
@@ -671,8 +672,9 @@ let alert = (msg) => {
 };
 
 let showSuccess = () => setTimeout(()=>alert('You win!'),1);
+let listen = (target, ...args) => target.addEventListener(...args);
 
-canvas.addEventListener('click', e => {
+listen(canvas, EVT_CLICK, e => {
 	clearTimer();
 	if (uiState == UI_STATE_ANIMATE) {
 		toggleUIState(UI_STATE_IDLE);
@@ -709,11 +711,11 @@ canvas.addEventListener('click', e => {
 	}
 });
 
-$1('.msg .msg-btn-ok').addEventListener('click', e => {
+listen($1('.msg .msg-btn-ok'), EVT_CLICK, e => {
 	$1('.msg').classList.toggle('visible', false);
 });
 
-$1('#btn-solve').addEventListener('click', e => {
+listen($1('#btn-solve'), EVT_CLICK, e => {
 	clearTimer();
 	let re = solveBFS(board);
 	console.log(re);
@@ -740,20 +742,20 @@ $1('#btn-solve').addEventListener('click', e => {
 	}
 });
 
-$1('#btn-reset').addEventListener('click', e => {
+listen($1('#btn-reset'), EVT_CLICK, e => {
 	clearTimer();
 	board.gotoHistory(0) && board.render();
 	updateUndoRedoButton();
 });
-$1('#btn-undo').addEventListener('click', e => {
+listen($1('#btn-undo'), EVT_CLICK, e => {
 	board.goHistory(-1) && board.render();
 	updateUndoRedoButton();
 });
-$1('#btn-redo').addEventListener('click', e => {
+listen($1('#btn-redo'), EVT_CLICK, e => {
 	board.goHistory(1) && board.render();
 	updateUndoRedoButton();
 });
-document.addEventListener('keyup', e => {
+listen(document, 'keyup', e => {
 	if (uiState == UI_STATE_IDLE && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
 		if (e.key == 'ArrowLeft') {
 			$1('#btn-undo').click();
@@ -762,10 +764,10 @@ document.addEventListener('keyup', e => {
 		}
 	}
 });
-window.addEventListener('resize', doResize);
+listen(window, 'resize', doResize);
 
-$1('#btn-prev-level').addEventListener('click', prevLevel);
-$1('#btn-next-level').addEventListener('click', nextLevel);
+listen($1('#btn-prev-level'), EVT_CLICK, prevLevel);
+listen($1('#btn-next-level'), EVT_CLICK, nextLevel);
 
 plank_puzzle_levels_6x6.push(...plank_puzzle_levels_6x6_addelete);
 
