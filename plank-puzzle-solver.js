@@ -3,7 +3,9 @@
 // rollup plank-puzzle-solver.js --format es | terser --output plank-puzzle-solver.min.js --module --ecma 2017 --format ascii_only --toplevel --compress drop_console=true --mangle --mangle-props keep_quoted,reserved=[_foo,bar_] --enclose document,Array,Math:document,Array,Math
 
 import { plank_puzzle_levels_6x6 } from "./plank-puzzle-levels.js";
-import { plank_puzzle_levels_6x6_addelete } from "./plank-puzzle-levels-addelete.js";
+import { plank_puzzle_levels_6x6_addelete } from "./plank-puzzle-levels-addelete2.js";
+
+plank_puzzle_levels_6x6.push(...plank_puzzle_levels_6x6_addelete);
 
 class Point {
 	/**
@@ -779,8 +781,6 @@ listen(window, 'resize', doResize);
 
 listen($1('#btn-prev-level'), EVT_CLICK, prevLevel);
 listen($1('#btn-next-level'), EVT_CLICK, nextLevel);
-
-plank_puzzle_levels_6x6.push(...plank_puzzle_levels_6x6_addelete);
 
 if (usp.has('p') && usp.has('n')) {
 	$1('#level-number').textContent = usp.get('t') || 'Customized';
