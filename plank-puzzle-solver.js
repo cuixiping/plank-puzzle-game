@@ -658,8 +658,15 @@ let initBoard = (positions, nodes) => {
 };
 
 let goLevel = (offset) => {
-	currLevelIndex = (currLevelIndex + offset) % plank_puzzle_levels_6x6.length;
-	let level = plank_puzzle_levels_6x6[currLevelIndex];
+	let levelIndex = (currLevelIndex + offset) % plank_puzzle_levels_6x6.length;
+	if (levelIndex < 0) {
+		levelIndex += plank_puzzle_levels_6x6.length;
+	}
+	let level = plank_puzzle_levels_6x6[levelIndex];
+	if (!level) {
+		return;
+	}
+	currLevelIndex = levelIndex;
 	initBoard(level.positions, level.nodes);
 	$1('#level-number').textContent = (currLevelIndex + 1) + '/' + plank_puzzle_levels_6x6.length + ' ' + (level['name']||'');
 };
@@ -675,6 +682,10 @@ let showSuccess = () => setTimeout(()=>alert('You win!'),1);
 let listen = (target, ...args) => target.addEventListener(...args);
 
 listen(canvas, EVT_CLICK, e => {
+	if (mode == MODE_EDIT) {
+		editorClick(e.offsetX, e.offsetY);
+		return;
+	}
 	clearTimer();
 	if (uiState == UI_STATE_ANIMATE) {
 		toggleUIState(UI_STATE_IDLE);
@@ -756,7 +767,7 @@ listen($1('#btn-redo'), EVT_CLICK, e => {
 	updateUndoRedoButton();
 });
 listen(document, 'keyup', e => {
-	if (uiState == UI_STATE_IDLE && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+	if (mode == MODE_PLAY && uiState == UI_STATE_IDLE && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
 		if (e.key == 'ArrowLeft') {
 			$1('#btn-undo').click();
 		} else if (e.key == 'ArrowRight') {
@@ -779,3 +790,516 @@ if (usp.has('p') && usp.has('n')) {
 
 initBoard(strPositions, strNodes);
 doResize();
+
+// ===================== Level editor =====================
+const MODE_PLAY = 'play', MODE_EDIT = 'edit';
+let mode = MODE_PLAY;
+let editorTool = 'node';
+let pendingStickPoint = null;
+/** @type {{w:number,h:number,start:Point,end:Point,rows:number[][],sticks:{x1:number,y1:number,x2:number,y2:number}[],undoStack:string[]}} */
+let editor = null;
+const LS_KEY = 'plank-custom-levels';
+const EDITOR_SIZE_MAX = 9;
+
+let newEditor = (w = 6, h = 6) => ({w, h, start: null, end: null, rows: [], sticks: [], undoStack: []});
+let clamp = (n, min, max) => Math.min(max, Math.max(min, n));
+let canonStick = (x1, y1, x2, y2) => (x1 > x2 || y1 > y2) ? {x1: x2, y1: y2, x2: x1, y2: y1} : {x1, y1, x2, y2};
+let stickKey = s => `${s.x1},${s.y1},${s.x2},${s.y2}`;
+let stickContainsPoint = (s, p) => s.x1 == s.x2
+	? (p.x == s.x1 && p.y >= Math.min(s.y1, s.y2) && p.y <= Math.max(s.y1, s.y2))
+	: (p.y == s.y1 && p.x >= Math.min(s.x1, s.x2) && p.x <= Math.max(s.x1, s.x2));
+
+// 节点按行存储：同一行（列）中相邻的两个节点会连成一条可落棍的边。
+// 与关卡数据 nodes 字符串的编码一致：每行为「数量 + 按 x 升序的坐标」，序列化时统一去重排序
+let addXToRow = (xs, x) => {
+	let i = xs.findIndex(v => v > x);
+	xs.splice(i < 0 ? xs.length : i, 0, x);
+};
+let addNodeToRow = (ed, x, y) => {
+	if (!ed.rows[y]) {
+		ed.rows[y] = [];
+	}
+	if (!ed.rows[y].includes(x)) {
+		addXToRow(ed.rows[y], x);
+	}
+};
+let hasNodeAt = (ed, x, y) => !!ed.rows[y] && ed.rows[y].includes(x);
+let delNodeAt = (ed, x, y) => {
+	if (ed.rows[y]) {
+		ed.rows[y] = ed.rows[y].filter(v => v != x);
+	}
+	// 同时移除连接在该节点上的棍子，避免出现端点没有节点的棍子
+	ed.sticks = ed.sticks.filter(s => !((s.x1 == x && s.y1 == y) || (s.x2 == x && s.y2 == y)));
+};
+let nodeCount = ed => ed.rows.reduce((n, xs) => n + (xs ? xs.length : 0), 0);
+let isStartEndAt = (ed, x, y) => (ed.start && ed.start.x == x && ed.start.y == y) || (ed.end && ed.end.x == x && ed.end.y == y);
+// (x,y) 处是否有节点（节点行中的节点，或作为强制节点的起点/终点）
+let hasNodeOrPointAt = (ed, x, y) => hasNodeAt(ed, x, y) || isStartEndAt(ed, x, y);
+// 棍子中间（非端点）是否有节点：不允许一根棍子跨过中间的节点
+let nodesInStickMiddle = (ed, s) => {
+	if (s.x1 == s.x2) {
+		for (let y = Math.min(s.y1, s.y2) + 1; y < Math.max(s.y1, s.y2); y++) {
+			if (hasNodeOrPointAt(ed, s.x1, y)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	for (let x = Math.min(s.x1, s.x2) + 1; x < Math.max(s.x1, s.x2); x++) {
+		if (hasNodeOrPointAt(ed, x, s.y1)) {
+			return true;
+		}
+	}
+	return false;
+};
+// 某点是否位于某根棍子的中间
+let pointInStickMiddle = (s, x, y) => s.x1 == s.x2
+	? (x == s.x1 && y > Math.min(s.y1, s.y2) && y < Math.max(s.y1, s.y2))
+	: (y == s.y1 && x > Math.min(s.x1, s.x2) && x < Math.max(s.x1, s.x2));
+let nodeInStickMiddle = (ed, x, y) => ed.sticks.some(s => pointInStickMiddle(s, x, y));
+
+let editorSnapshot = ed => JSON.stringify({w: ed.w, h: ed.h, start: ed.start, end: ed.end, rows: ed.rows, sticks: ed.sticks});
+let editorPushUndo = ed => {
+	ed.undoStack.push(editorSnapshot(ed));
+	if (ed.undoStack.length > 200) {
+		ed.undoStack.shift();
+	}
+};
+let editorUndo = () => {
+	if (!editor || !editor.undoStack.length) {
+		return;
+	}
+	let st = JSON.parse(editor.undoStack.pop());
+	editor = {
+		w: st.w, h: st.h,
+		start: st.start && new Point(st.start.x, st.start.y),
+		end: st.end && new Point(st.end.x, st.end.y),
+		rows: st.rows,
+		sticks: st.sticks,
+		undoStack: editor.undoStack
+	};
+	pendingStickPoint = null;
+	renderEditor();
+};
+
+/** 序列化为与关卡数据相同的 positions/nodes 字符串（start/end 也会作为节点写入） */
+function editorSerialize(ed) {
+	let {toChar} = Board;
+	let start = ed.start || new Point(0, 0);
+	let end = ed.end || new Point(ed.w - 1, ed.h - 1);
+	let positions = toChar(ed.w) + toChar(ed.h) + toChar(start.x) + toChar(start.y) + toChar(end.x) + toChar(end.y)
+		+ ed.sticks.map(s => toChar(s.x1) + toChar(s.y1) + toChar(s.x2) + toChar(s.y2)).join('');
+	// start/end 必须落在节点上，否则边无法连接到起点/终点，棍子可能永远到不了终点
+	let rows = ed.rows.map(xs => xs ? xs.slice() : []);
+	let ensureNode = p => {
+		if (!p) {
+			return;
+		}
+		let xs = rows[p.y] || (rows[p.y] = []);
+		if (!xs.includes(p.x)) {
+			xs.push(p.x);
+		}
+	};
+	ensureNode(start);
+	ensureNode(end);
+	let lastY = -1;
+	rows.forEach((xs, y) => {
+		if (xs && xs.length) {
+			lastY = y;
+		}
+	});
+	let nodes = '';
+	for (let y = 0; y <= lastY; y++) {
+		// 规范化：去重并按 x 升序，与原关卡数据的编码方式一致
+		let xs = [...new Set(rows[y] || [])].sort((a, b) => a - b);
+		nodes += toChar(xs.length) + xs.map(x => toChar(x)).join('');
+	}
+	return {positions, nodes};
+}
+
+/** 从 positions/nodes 字符串导入编辑器状态 */
+function editorImport(positions, nodes) {
+	let ed = newEditor();
+	let p = Board.parsePositions(positions);
+	ed.w = p.width;
+	ed.h = p.height;
+	ed.start = p.start;
+	ed.end = p.end;
+	ed.sticks = p.sticks.map(s => canonStick(s.p1.x, s.p1.y, s.p2.x, s.p2.y));
+	// 节点按行存储（序列化时会统一排序去重）
+	for (const node of Board.parseNodes(nodes).nodes) {
+		if (!ed.rows[node.y]) {
+			ed.rows[node.y] = [];
+		}
+		ed.rows[node.y].push(node.x);
+	}
+	return ed;
+}
+
+function editorValidate(ed) {
+	if (!ed.start) {
+		return 'Please set the start point first (tool: Start).';
+	}
+	if (!ed.end) {
+		return 'Please set the end point first (tool: End).';
+	}
+	if (ed.start.equal(ed.end)) {
+		return 'Start and end cannot be the same point.';
+	}
+	if (!ed.sticks.length) {
+		return 'Please add at least one stick (tool: Stick).';
+	}
+	if (!ed.sticks.some(s => stickContainsPoint(s, ed.start))) {
+		return 'No stick at the start point, the puzzle cannot start.';
+	}
+	// 终点必须位于某条边（或初始棍子）上，否则任何棍子都无法覆盖终点
+	let {positions, nodes} = editorSerialize(ed);
+	let b = Board.parseText2(positions, nodes);
+	let onEdge = (edge, p) => edge.isH
+		? (edge.p1.y == p.y && p.x >= Math.min(edge.p1.x, edge.p2.x) && p.x <= Math.max(edge.p1.x, edge.p2.x))
+		: (edge.p1.x == p.x && p.y >= Math.min(edge.p1.y, edge.p2.y) && p.y <= Math.max(edge.p1.y, edge.p2.y));
+	if (!b.edges.some(edge => onEdge(edge, ed.end))
+		&& !b.sticks.some(s => stickContainsPoint(canonStick(s.p1.x, s.p1.y, s.p2.x, s.p2.y), ed.end))) {
+		return 'No stick can ever reach the end point: add nodes so that an edge passes through it.';
+	}
+	return '';
+}
+
+/** 用编辑器当前状态构造 Board 并渲染（与试玩时看到的完全一致） */
+function renderEditor() {
+	let {positions, nodes} = editorSerialize(editor);
+	board = Board.parseText2(positions, nodes);
+	board.initRenderConfig(ctx, 0, 0, canvas.width, canvas.height);
+	board.render();
+	// 编辑辅助：淡显由节点链成的边（可落棍的位置）
+	{
+		let {cellSize, offsetX, offsetY} = board.ctxConfig;
+		ctx.save();
+		ctx.translate(offsetX, offsetY);
+		ctx.strokeStyle = '#00000026';
+		ctx.lineWidth = Math.max(1, cellSize * 0.04);
+		ctx.beginPath();
+		for (const edge of board.edges) {
+			if (edge._size > 0) {
+				ctx.moveTo(edge.p1.x * cellSize, edge.p1.y * cellSize);
+				ctx.lineTo(edge.p2.x * cellSize, edge.p2.y * cellSize);
+			}
+		}
+		ctx.stroke();
+		ctx.restore();
+	}
+	// 棍子工具：高亮已选的起点和同行/同列的候选点
+	if (editorTool == 'stick' && pendingStickPoint) {
+		let {cellSize, nodeR, offsetX, offsetY} = board.ctxConfig;
+		ctx.save();
+		ctx.translate(offsetX, offsetY);
+		ctx.lineWidth = 2;
+		ctx.strokeStyle = '#e91e63';
+		ctx.beginPath();
+		ctx.ellipse(pendingStickPoint.x * cellSize, pendingStickPoint.y * cellSize, nodeR * 1.8, nodeR * 1.8, 0, 0, Math.PI * 2);
+		ctx.stroke();
+		ctx.strokeStyle = '#e91e6388';
+		for (let y = 0; y < editor.rows.length; y++) {
+			for (const x of editor.rows[y] || []) {
+				if (x == pendingStickPoint.x || y == pendingStickPoint.y) {
+					ctx.beginPath();
+					ctx.ellipse(x * cellSize, y * cellSize, nodeR * 1.8, nodeR * 1.8, 0, 0, Math.PI * 2);
+					ctx.stroke();
+				}
+			}
+		}
+		ctx.restore();
+	}
+	$1('#edit-w').value = editor.w;
+	$1('#edit-h').value = editor.h;
+	$1('#btn-edit-undo').disabled = !editor.undoStack.length;
+	$1('#level-number').textContent = `Edit ${editor.w}x${editor.h}`
+		+ `  S:${editor.start ? `(${editor.start.x},${editor.start.y})` : '-'}`
+		+ `  E:${editor.end ? `(${editor.end.x},${editor.end.y})` : '-'}`
+		+ `  nodes:${nodeCount(editor)}  sticks:${editor.sticks.length}`;
+}
+
+/** 编辑模式下的画布点击 */
+function editorClick(ex, ey) {
+	let ed = editor;
+	let {cellSize, offsetX, offsetY} = board.ctxConfig;
+	let gx = Math.round((ex - offsetX) / cellSize), gy = Math.round((ey - offsetY) / cellSize);
+	if (gx < 0 || gx >= ed.w || gy < 0 || gy >= ed.h) {
+		return;
+	}
+	let isStartOrEnd = isStartEndAt(ed, gx, gy);
+	switch (editorTool) {
+		case 'node': {
+			if (isStartOrEnd) {
+				return; // start/end 固定带节点，先切换到 Start/End 工具移动它们
+			}
+			if (!hasNodeAt(ed, gx, gy) && nodeInStickMiddle(ed, gx, gy)) {
+				alert('A node cannot be placed in the middle of a stick.');
+				return;
+			}
+			editorPushUndo(ed);
+			if (hasNodeAt(ed, gx, gy)) {
+				delNodeAt(ed, gx, gy);
+			} else {
+				addNodeToRow(ed, gx, gy);
+			}
+			break;
+		}
+		case 'start':
+		case 'end': {
+			if (!hasNodeAt(ed, gx, gy) && nodeInStickMiddle(ed, gx, gy)) {
+				alert('Start/end point cannot be placed in the middle of a stick.');
+				return;
+			}
+			editorPushUndo(ed);
+			if (editorTool == 'start') {
+				ed.start = new Point(gx, gy);
+			} else {
+				ed.end = new Point(gx, gy);
+			}
+			// start/end 需要落在节点上（边才能连接到起点/终点），自动补节点
+			addNodeToRow(ed, gx, gy);
+			break;
+		}
+		case 'stick': {
+			// 两次点击确定一根棍子的两个端点（自动吸附到网格点）
+			if (!pendingStickPoint) {
+				pendingStickPoint = new Point(gx, gy);
+				break;
+			}
+			if (pendingStickPoint.x == gx && pendingStickPoint.y == gy) {
+				pendingStickPoint = null;
+				break;
+			}
+			if (pendingStickPoint.x != gx && pendingStickPoint.y != gy) {
+				alert('Stick must be horizontal or vertical.');
+				break;
+			}
+			let stick = canonStick(pendingStickPoint.x, pendingStickPoint.y, gx, gy);
+			pendingStickPoint = null;
+			let index = ed.sticks.findIndex(s => stickKey(s) == stickKey(stick));
+			if (index >= 0) {
+				editorPushUndo(ed);
+				ed.sticks.splice(index, 1);
+				break;
+			}
+			let stickObj = new Stick(new Point(stick.x1, stick.y1), new Point(stick.x2, stick.y2));
+			let crossStick = ed.sticks.find(s => board.isEdgeCross(stickObj, new Stick(new Point(s.x1, s.y1), new Point(s.x2, s.y2))));
+			if (crossStick) {
+				alert('Sticks cannot cross each other.');
+				break;
+			}
+			if (nodesInStickMiddle(ed, stick)) {
+				alert('A stick cannot pass through nodes in its middle.');
+				break;
+			}
+			if (nodeInStickMiddle(ed, stick.x1, stick.y1) || nodeInStickMiddle(ed, stick.x2, stick.y2)) {
+				alert('Stick endpoints cannot be in the middle of another stick.');
+				break;
+			}
+			editorPushUndo(ed);
+			ed.sticks.push(stick);
+			// 端点必须落在节点上，缺少的自动补节点
+			addNodeToRow(ed, stick.x1, stick.y1);
+			addNodeToRow(ed, stick.x2, stick.y2);
+			break;
+		}
+		case 'erase': {
+			let index = ed.sticks.findIndex(s => stickContainsPoint(s, new Point(gx, gy)));
+			if (index >= 0) {
+				editorPushUndo(ed);
+				ed.sticks.splice(index, 1);
+				break;
+			}
+			if (isStartOrEnd) {
+				// 起点/终点不能被擦除（它们会作为节点强制保留在关卡数据里），移动请用 Start/End 工具
+				alert('Start/end point cannot be erased. Use the Start/End tool to move it.');
+				return;
+			}
+			if (hasNodeAt(ed, gx, gy)) {
+				editorPushUndo(ed);
+				delNodeAt(ed, gx, gy);
+			}
+			break;
+		}
+	}
+	renderEditor();
+}
+
+let getSavedLevels = () => {
+	try {
+		return JSON.parse(localStorage.getItem(LS_KEY)) || [];
+	} catch (e) {
+		return [];
+	}
+};
+let setSavedLevels = list => localStorage.setItem(LS_KEY, JSON.stringify(list));
+let escapeHtml = s => s.replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+let refreshSavedSelect = () => {
+	let list = getSavedLevels();
+	$1('#edit-saved').innerHTML = '<option value="">-- saved levels --</option>'
+		+ list.map((l, i) => `<option value="${i}">${escapeHtml(l.name)}</option>`).join('');
+};
+
+let setMode = m => {
+	mode = m;
+	$1('#editor-bar').hidden = m != MODE_EDIT;
+	$1('#btn-edit').textContent = m == MODE_EDIT ? 'Play' : 'Edit';
+	for (const id of ['#btn-solve', '#btn-reset', '#btn-undo', '#btn-redo', '#btn-prev-level', '#btn-next-level']) {
+		$1(id).disabled = m == MODE_EDIT;
+	}
+	if (m == MODE_EDIT) {
+		clearTimer();
+		// 导入当前关卡，可在其基础上修改
+		editor = editorImport(strPositions, strNodes);
+		pendingStickPoint = null;
+		renderEditor();
+	} else {
+		updateUndoRedoButton();
+		if (board) {
+			board.render();
+		}
+	}
+};
+
+let startTestPlay = () => {
+	let err = editorValidate(editor);
+	if (err) {
+		alert(err);
+		return false;
+	}
+	let {positions, nodes} = editorSerialize(editor);
+	initBoard(positions, nodes);
+	setMode(MODE_PLAY);
+	$1('#level-number').textContent = 'Test: ' + ($1('#edit-name').value.trim() || 'custom level');
+	return true;
+};
+
+listen($1('#btn-edit'), EVT_CLICK, () => {
+	if (mode == MODE_EDIT) {
+		startTestPlay(); // 编辑 -> 试玩
+	} else {
+		setMode(MODE_EDIT); // 试玩 -> 编辑（导入当前关卡）
+	}
+});
+listen($1('#edit-tool'), 'change', e => {
+	editorTool = e.target.value;
+	pendingStickPoint = null;
+	if (mode == MODE_EDIT) {
+		renderEditor();
+	}
+});
+let applyEditorSize = () => {
+	let w = clamp(parseInt($1('#edit-w').value) || 6, 3, EDITOR_SIZE_MAX);
+	let h = clamp(parseInt($1('#edit-h').value) || 6, 3, EDITOR_SIZE_MAX);
+	editorPushUndo(editor);
+	editor.w = w;
+	editor.h = h;
+	let inRange = (x, y) => x >= 0 && x < w && y >= 0 && y < h;
+	editor.rows = editor.rows.slice(0, h).map(xs => (xs || []).filter(x => x < w));
+	editor.sticks = editor.sticks.filter(s => inRange(s.x1, s.y1) && inRange(s.x2, s.y2));
+	if (editor.start && !inRange(editor.start.x, editor.start.y)) {
+		editor.start = null;
+	}
+	if (editor.end && !inRange(editor.end.x, editor.end.y)) {
+		editor.end = null;
+	}
+	pendingStickPoint = null;
+	renderEditor();
+};
+listen($1('#edit-w'), 'change', applyEditorSize);
+listen($1('#edit-h'), 'change', applyEditorSize);
+listen($1('#btn-edit-clear'), EVT_CLICK, () => {
+	editorPushUndo(editor);
+	let undoStack = editor.undoStack;
+	let {start, end} = editor; // 清空时保留起点/终点位置
+	editor = newEditor(editor.w, editor.h);
+	editor.start = start;
+	editor.end = end;
+	editor.undoStack = undoStack;
+	pendingStickPoint = null;
+	renderEditor();
+});
+listen($1('#btn-edit-undo'), EVT_CLICK, editorUndo);
+listen($1('#btn-edit-test'), EVT_CLICK, startTestPlay);
+
+listen($1('#btn-edit-save'), EVT_CLICK, () => {
+	let err = editorValidate(editor);
+	if (err) {
+		alert(err);
+		return;
+	}
+	let name = $1('#edit-name').value.trim() || ('custom-' + (getSavedLevels().length + 1));
+	let {positions, nodes} = editorSerialize(editor);
+	let list = getSavedLevels();
+	let level = {name, positions, nodes};
+	let index = list.findIndex(l => l.name == name);
+	if (index >= 0) {
+		list[index] = level;
+	} else {
+		index = list.length;
+		list.push(level);
+	}
+	setSavedLevels(list);
+	refreshSavedSelect();
+	$1('#edit-saved').value = String(index);
+	alert(`Saved "${name}".`);
+});
+
+listen($1('#btn-edit-load'), EVT_CLICK, () => {
+	let i = $1('#edit-saved').value;
+	if (i === '') {
+		alert('Choose a saved level first.');
+		return;
+	}
+	let level = getSavedLevels()[+i];
+	if (!level) {
+		return;
+	}
+	try {
+		editorPushUndo(editor);
+		editor = editorImport(level.positions, level.nodes);
+		$1('#edit-name').value = level.name;
+		pendingStickPoint = null;
+		renderEditor();
+	} catch (e) {
+		alert('Failed to load level: ' + e);
+	}
+});
+
+listen($1('#btn-edit-del'), EVT_CLICK, () => {
+	let i = $1('#edit-saved').value;
+	if (i === '') {
+		alert('Choose a saved level first.');
+		return;
+	}
+	let list = getSavedLevels();
+	if (!list[+i]) {
+		return;
+	}
+	list.splice(+i, 1);
+	setSavedLevels(list);
+	refreshSavedSelect();
+	alert('Deleted.');
+});
+
+listen($1('#btn-edit-copy'), EVT_CLICK, () => {
+	let err = editorValidate(editor);
+	if (err) {
+		alert(err);
+		return;
+	}
+	let {positions, nodes} = editorSerialize(editor);
+	let name = $1('#edit-name').value.trim() || 'custom';
+	let url = `${location.origin}${location.pathname}?p=${positions}&n=${nodes}&t=${encodeURIComponent(name)}`;
+	if (navigator.clipboard && navigator.clipboard.writeText) {
+		navigator.clipboard.writeText(url).then(
+			() => alert('Share URL copied:\n' + url),
+			() => alert('Copy this URL:\n' + url)
+		);
+	} else {
+		alert('Copy this URL:\n' + url);
+	}
+});
+
+refreshSavedSelect();
